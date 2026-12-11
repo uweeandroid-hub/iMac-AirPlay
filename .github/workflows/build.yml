@@ -1,4 +1,4 @@
-ame: iMac AirPlay Intel DMG
+name: iMac AirPlay Intel DMG
 on:
   workflow_dispatch:
 permissions:
