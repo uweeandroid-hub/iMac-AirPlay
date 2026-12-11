@@ -1,0 +1,259 @@
+ame: iMac AirPlay Intel DMG
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Intel-App und DMG bauen
+        shell: bash
+        run: |
+          set -euxo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install autoconf automake pkgconf popt libconfig openssl@3
+          WORK="$RUNNER_TEMP/imac-airplay"
+          mkdir -p "$WORK" "$GITHUB_WORKSPACE/output"
+          cd "$WORK"
+          # Build FFmpeg's audio decoder libraries locally on the cloud runner.
+          curl --fail --location --retry 3 https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz -o ffmpeg.tar.xz
+          tar xf ffmpeg.tar.xz
+          cd ffmpeg-8.1.2
+          ./configure --prefix="$WORK/ffmpeg" --install-name-dir="$WORK/ffmpeg/lib" \
+            --enable-shared --disable-static --disable-programs --disable-doc \
+            --disable-autodetect --disable-network --disable-x86asm --disable-everything \
+            --enable-decoder=alac,aac --enable-parser=aac --enable-protocol=file \
+            --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
+            --disable-avdevice --disable-avfilter --disable-swscale
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          cd "$WORK"
+          curl --fail --location --retry 3 https://github.com/mikebrady/shairport-sync/archive/refs/tags/5.6.3.tar.gz -o shairport.tar.gz
+          echo '670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e  shairport.tar.gz' | shasum -a 256 -c -
+          tar xf shairport.tar.gz
+          cd shairport-sync-5.6.3
+          export PKG_CONFIG_PATH="$WORK/ffmpeg/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix popt)/lib/pkgconfig:$(brew --prefix libconfig)/lib/pkgconfig"
+          autoreconf -fi
+          LDFLAGS="-Wl,-headerpad_max_install_names" ./configure --with-os=darwin --with-dns_sd --with-ssl=openssl --with-coreaudio --with-ffmpeg
+          make -j"$(sysctl -n hw.ncpu)"
+          APP="$WORK/staging/iMac AirPlay.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
+          cp shairport-sync "$APP/Contents/MacOS/"
+          cp LICENSE* "$APP/Contents/Resources/Licenses/" || true
+          cp "$WORK/ffmpeg-8.1.2/COPYING.LGPLv2.1" "$APP/Contents/Resources/Licenses/FFmpeg-LGPL.txt"
+          for dep in popt libconfig openssl@3; do
+            mkdir -p "$APP/Contents/Resources/Licenses/$dep"
+            find -L "$(brew --prefix "$dep")" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' \) -exec cp {} "$APP/Contents/Resources/Licenses/$dep/" \;
+          done
+          cd "$WORK"
+          cat > main.swift <<'SWIFT'
+          import AppKit
+          import Foundation
+
+          final class Receiver: NSObject, NSApplicationDelegate {
+              private var item: NSStatusItem!
+              private let state = NSMenuItem(title: "Empfänger gestoppt", action: nil, keyEquivalent: "")
+              private let toggle = NSMenuItem(title: "Empfänger starten", action: #selector(switchReceiver), keyEquivalent: "")
+              private var process: Process?
+              private var stopping = false
+              private let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/iMac AirPlay.log")
+
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                  item.button?.image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "iMac AirPlay")
+                  item.button?.title = " AirPlay"
+                  let menu = NSMenu()
+                  menu.autoenablesItems = false
+                  let name = NSMenuItem(title: "iMac 2017 · AirPlay Audio", action: nil, keyEquivalent: "")
+                  name.isEnabled = false
+                  state.isEnabled = false
+                  menu.addItem(name)
+                  menu.addItem(state)
+                  menu.addItem(.separator())
+                  toggle.target = self
+                  menu.addItem(toggle)
+                  let log = NSMenuItem(title: "Protokoll öffnen", action: #selector(openLog), keyEquivalent: "")
+                  log.target = self
+                  menu.addItem(log)
+                  menu.addItem(.separator())
+                  let quit = NSMenuItem(title: "Beenden", action: #selector(quitApp), keyEquivalent: "q")
+                  quit.target = self
+                  menu.addItem(quit)
+                  item.menu = menu
+                  start()
+              }
+
+              @objc private func switchReceiver() {
+                  if let p = process, p.isRunning {
+                      stopping = true
+                      toggle.isEnabled = false
+                      state.title = "Empfänger wird gestoppt …"
+                      p.terminate()
+                  } else { start() }
+              }
+
+              private func start() {
+                  guard process == nil else { return }
+                  do {
+                      guard let binary = Bundle.main.url(forAuxiliaryExecutable: "shairport-sync"),
+                            let config = Bundle.main.url(forResource: "receiver", withExtension: "conf") else {
+                          throw NSError(domain: "iMac AirPlay", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empfängerdateien fehlen."])
+                      }
+                      try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                      try Data().write(to: logURL, options: .atomic)
+                      let log = try FileHandle(forWritingTo: logURL)
+                      let p = Process()
+                      p.executableURL = binary
+                      p.arguments = ["-c", config.path, "-a", "iMac 2017", "-o", "coreaudio", "-p", "7001"]
+                      p.standardOutput = log
+                      p.standardError = log
+                      p.standardInput = FileHandle.nullDevice
+                      p.terminationHandler = { [weak self] ended in
+                          DispatchQueue.main.async {
+                              guard let self = self, self.process === ended else { return }
+                              self.process = nil
+                              self.state.title = self.stopping ? "Empfänger gestoppt" : "Empfänger beendet (Code \(ended.terminationStatus))"
+                              self.stopping = false
+                              self.toggle.title = "Empfänger starten"
+                              self.toggle.isEnabled = true
+                          }
+                      }
+                      try p.run()
+                      try? log.close()
+                      process = p
+                      stopping = false
+                      state.title = "Empfänger gestartet"
+                      toggle.title = "Empfänger stoppen"
+                      toggle.isEnabled = true
+                  } catch {
+                      state.title = "Start fehlgeschlagen"
+                      let alert = NSAlert(error: error)
+                      alert.runModal()
+                  }
+              }
+
+              @objc private func openLog() { NSWorkspace.shared.open(logURL) }
+              @objc private func quitApp() { NSApp.terminate(nil) }
+              func applicationWillTerminate(_ notification: Notification) {
+                  if let p = process, p.isRunning { p.terminate() }
+              }
+          }
+          let app = NSApplication.shared
+          let delegate = Receiver()
+          app.delegate = delegate
+          app.setActivationPolicy(.accessory)
+          app.run()
+          SWIFT
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>iMacAirPlay</string>
+          <key>CFBundleIdentifier</key><string>local.imac.airplayreceiver</string>
+          <key>CFBundleName</key><string>iMac AirPlay</string>
+          <key>CFBundleDisplayName</key><string>iMac AirPlay</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>0.1</string>
+          <key>LSMinimumSystemVersion</key><string>15.0</string>
+          <key>LSUIElement</key><true/>
+          <key>NSLocalNetworkUsageDescription</key><string>Empfängt Musik von AirPlay-Geräten im lokalen Netzwerk.</string>
+          <key>NSBonjourServices</key><array><string>_raop._tcp</string><string>_airplay._tcp</string></array>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          cat > "$APP/Contents/Resources/receiver.conf" <<'CONF'
+          general = { name = "iMac 2017"; };
+          CONF
+          cat > bundle.py <<'PYTHON'
+          import os, re, shutil, subprocess, sys
+          from pathlib import Path
+          app = Path(sys.argv[1]).resolve()
+          receiver = app / "Contents/MacOS/shairport-sync"
+          frameworks = app / "Contents/Frameworks"
+          frameworks.mkdir(exist_ok=True)
+
+          def out(*args):
+              return subprocess.check_output(args, text=True)
+
+          def deps(path):
+              return [line.strip().split(" (compatibility version", 1)[0] for line in out("otool", "-L", str(path)).splitlines()[1:] if line.strip()]
+
+          def rpaths(path):
+              lines = out("otool", "-l", str(path)).splitlines()
+              return [re.match(r"\s*path (.+) \(offset \d+\)", lines[i+2]).group(1)
+                      for i, line in enumerate(lines) if line.strip() == "cmd LC_RPATH"]
+
+          def resolve(name, original):
+              def expand(s):
+                  return s.replace("@loader_path", str(original.parent)).replace("@executable_path", str(receiver.parent))
+              if name.startswith("@rpath/"):
+                  for root in rpaths(original) + rpaths(receiver):
+                      p = Path(expand(root)) / name[len("@rpath/"):]
+                      if p.exists(): return p.resolve()
+                  raise RuntimeError(f"Unresolved @rpath: {name} ({original})")
+              p = Path(expand(name))
+              if not p.is_file(): raise RuntimeError(f"Missing library: {name} ({original})")
+              return p.resolve()
+
+          queue = [(receiver, receiver)]
+          copied = {}
+          while queue:
+              original, target = queue.pop(0)
+              dylib = target != receiver
+              old_deps = deps(original)
+              # otool -L lists a dylib's own install name first.
+              if dylib:
+                  old_deps = old_deps[1:]
+                  subprocess.check_call(["install_name_tool", "-id", "@loader_path/" + target.name, str(target)])
+              for name in old_deps:
+                  if name.startswith(("/usr/lib/", "/System/Library/")): continue
+                  src = resolve(name, original)
+                  dest = frameworks / src.name
+                  if dest.name in copied and copied[dest.name] != src:
+                      raise RuntimeError(f"Library name collision: {src}")
+                  if dest.name not in copied:
+                      shutil.copy2(src, dest)
+                      dest.chmod(0o755)
+                      copied[dest.name] = src
+                      queue.append((src, dest))
+                  relative = "@loader_path/" + ("" if dylib else "../Frameworks/") + dest.name
+                  subprocess.check_call(["install_name_tool", "-change", name, relative, str(target)])
+          for target in [receiver, *frameworks.iterdir()]:
+              subprocess.check_call(["lipo", "-verify_arch", "x86_64", str(target)])
+              for name in deps(target):
+                  if not name.startswith(("/usr/lib/", "/System/Library/", "@loader_path/")):
+                      raise RuntimeError(f"Non-portable dependency: {name} ({target})")
+              subprocess.check_call(["codesign", "--force", "--sign", "-", str(target)])
+          PYTHON
+          python3 bundle.py "$APP"
+          xcrun swiftc -swift-version 5 -target x86_64-apple-macos15.0 -O main.swift -o "$APP/Contents/MacOS/iMacAirPlay"
+          plutil -lint "$APP/Contents/Info.plist"
+          lipo -verify_arch x86_64 "$APP/Contents/MacOS/iMacAirPlay"
+          codesign --force --sign - "$APP/Contents/MacOS/iMacAirPlay"
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          # Smoke-test the embedded receiver after moving the bundle to a new path.
+          mv "$APP" "$WORK/iMac AirPlay.app"
+          "$WORK/iMac AirPlay.app/Contents/MacOS/shairport-sync" -V 2>&1 | tee "$WORK/version.txt"
+          grep -i coreaudio "$WORK/version.txt"
+          mv "$WORK/iMac AirPlay.app" "$APP"
+          ln -s /Applications "$WORK/staging/Programme"
+          hdiutil create -volname 'iMac AirPlay' -srcfolder "$WORK/staging" -format UDZO -ov "$GITHUB_WORKSPACE/output/iMac-AirPlay-Intel.dmg"
+          hdiutil verify "$GITHUB_WORKSPACE/output/iMac-AirPlay-Intel.dmg"
+          # Include corresponding upstream source archives and configuration for personal rebuilds.
+          mkdir -p "$GITHUB_WORKSPACE/output/Quellcode"
+          cp "$WORK/ffmpeg.tar.xz" "$WORK/shairport.tar.gz" "$WORK/main.swift" "$WORK/bundle.py" "$GITHUB_WORKSPACE/output/Quellcode/"
+          cp "$GITHUB_WORKSPACE/.github/workflows/build.yml" "$GITHUB_WORKSPACE/output/Quellcode/"
+          brew list --versions popt libconfig openssl@3 > "$GITHUB_WORKSPACE/output/Quellcode/Homebrew-Versionen.txt"
+      - name: DMG und Quellcode bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: iMac-AirPlay-Intel
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
