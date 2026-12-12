@@ -224,7 +224,7 @@ jobs:
                   relative = "@loader_path/" + ("" if dylib else "../Frameworks/") + dest.name
                   subprocess.check_call(["install_name_tool", "-change", name, relative, str(target)])
           for target in [receiver, *frameworks.iterdir()]:
-              subprocess.check_call(["lipo", "-verify_arch", "x86_64", str(target)])
+              subprocess.check_call(["lipo", str(target), "-verify_arch", "x86_64"])
               for name in deps(target):
                   if not name.startswith(("/usr/lib/", "/System/Library/", "@loader_path/")):
                       raise RuntimeError(f"Non-portable dependency: {name} ({target})")
@@ -233,7 +233,7 @@ jobs:
           python3 bundle.py "$APP"
           xcrun swiftc -swift-version 5 -target x86_64-apple-macos15.0 -O main.swift -o "$APP/Contents/MacOS/iMacAirPlay"
           plutil -lint "$APP/Contents/Info.plist"
-          lipo -verify_arch x86_64 "$APP/Contents/MacOS/iMacAirPlay"
+          lipo "$APP/Contents/MacOS/iMacAirPlay" -verify_arch x86_64
           codesign --force --sign - "$APP/Contents/MacOS/iMacAirPlay"
           codesign --force --sign - "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
