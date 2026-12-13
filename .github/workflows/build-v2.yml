@@ -276,6 +276,13 @@ jobs:
               private var restart = false
               private var generation = UUID()
               private var lastProgress: Date?
+              private var lastArtworkAt: Date?
+              private var trackBatch: TrackBatch?
+              private struct TrackBatch {
+                  var title: String? = nil
+                  var artist: String? = nil
+                  var album: String? = nil
+              }
               private var timer: Timer?
                   let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/iMac AirPlay 2.log")
               var status: String { stopping ? "Wird gestoppt …" : streaming ? "Stream läuft" : running ? "Bereit zum Empfangen" : "Empfänger gestoppt" }
@@ -316,17 +323,48 @@ jobs:
                   toggleItem.title = running ? "Empfänger stoppen" : "Empfänger starten"
                   toggleItem.isEnabled = !stopping
               }
-              private func clearTrack() { title = ""; artist = ""; album = ""; art = nil; sender = ""; elapsed = nil; duration = nil; lastProgress = nil }
+              private func clearTrack() {
+                  title = ""; artist = ""; album = ""; art = nil; sender = ""
+                  elapsed = nil; duration = nil; lastProgress = nil
+                  lastArtworkAt = nil; trackBatch = nil
+              }
+              private func applyTrack(_ batch: TrackBatch) {
+                  let nextTitle = batch.title ?? title
+                  let nextArtist = batch.artist ?? artist
+                  let nextAlbum = batch.album ?? album
+                  if nextTitle != title || nextArtist != artist || nextAlbum != album {
+                      if nextTitle != title { elapsed = nil; duration = nil; lastProgress = nil }
+                      // Picture and text arrive independently. Keep an image that just arrived,
+                      // or the previous cover when the album is known to be unchanged.
+                      let recentArtwork = lastArtworkAt.map { Date().timeIntervalSince($0) < 5 } ?? false
+                      let sameAlbum = !album.isEmpty && batch.album != nil && nextAlbum == album
+                      if !title.isEmpty && !recentArtwork && !sameAlbum { art = nil; lastArtworkAt = nil }
+                      title = nextTitle; artist = nextArtist; album = nextAlbum
+                  }
+              }
               private func consume(_ type: String, _ code: String, _ data: Data) {
                   let text = String(data: data, encoding: .utf8) ?? ""
                   switch (type, code) {
                   case ("ssnc", "pbeg"), ("ssnc", "prsm"): streaming = true
                   case ("ssnc", "pend"): streaming = false; clearTrack()
                   case ("ssnc", "snam"): sender = text
-                  case ("ssnc", "PICT"): art = NSImage(data: data)
-                  case ("core", "minm"): if title != text { elapsed = nil; duration = nil; lastProgress = nil; art = nil }; title = text
-                  case ("core", "asar"): artist = text
-                  case ("core", "asal"): album = text
+                  case ("ssnc", "PICT"):
+                      // Do not discard the last valid image when an empty/invalid picture arrives.
+                      if !data.isEmpty, let image = NSImage(data: data), image.isValid {
+                          art = image; lastArtworkAt = Date()
+                      }
+                  case ("ssnc", "mdst"): trackBatch = TrackBatch()
+                  case ("ssnc", "mden"):
+                      if let batch = trackBatch { trackBatch = nil; applyTrack(batch) }
+                  case ("core", "minm"):
+                      if trackBatch != nil { trackBatch?.title = text }
+                      else { applyTrack(TrackBatch(title: text)) }
+                  case ("core", "asar"):
+                      if trackBatch != nil { trackBatch?.artist = text }
+                      else { applyTrack(TrackBatch(artist: text)) }
+                  case ("core", "asal"):
+                      if trackBatch != nil { trackBatch?.album = text }
+                      else { applyTrack(TrackBatch(album: text)) }
                   case ("ssnc", "prgr"):
                       let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/").compactMap { UInt32($0) }
                       if parts.count == 3 {
@@ -360,7 +398,15 @@ jobs:
                           guard let self = self, self.process === ended else { return }
                           self.generation = UUID(); self.process = nil; self.feed?.close(); self.feed = nil
                           self.running = false; self.streaming = false; self.clearTrack()
-                          if !self.stopping { self.error = "Empfänger beendet (Code \(ended.terminationStatus)). Bitte Protokoll prüfen." }
+                          if !self.stopping {
+                              self.readLog()
+                              let lower = self.logText.lowercased()
+                              if lower.contains("address already in use") || lower.contains("port is already in use") {
+                                  self.error = "AirPlay-Port bereits belegt. Bitte die alte AirPlay-App beenden und den Empfänger erneut starten."
+                              } else {
+                                  self.error = "Empfänger beendet (Code \(ended.terminationStatus)). Bitte Protokoll prüfen. Läuft noch eine andere AirPlay-App?"
+                              }
+                          }
                           self.stopping = false; self.updateMenu()
                           if self.restart { self.restart = false; self.start() }
                       } }
@@ -411,7 +457,7 @@ jobs:
                               else if page == "Protokoll" { logs }
                               else { about }
                               if !receiver.error.isEmpty { Label(receiver.error, systemImage: "exclamationmark.triangle").font(.callout).foregroundColor(.orange) }
-                              Text("Version 2.0 Beta · AirPlay Audio · Powered by Shairport Sync").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                              Text("Version 2.0.1 Beta · AirPlay Audio · Powered by Shairport Sync").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                           }.padding(24).frame(maxWidth: 850)
                       }.background(LinearGradient(colors: [Color.accentColor.opacity(0.10), Color(nsColor: .windowBackgroundColor)], startPoint: .topLeading, endPoint: .bottomTrailing))
                   }.frame(minWidth: 780, minHeight: 610).onAppear { draft = receiver.name }
@@ -474,7 +520,7 @@ jobs:
                   VStack(alignment: .leading, spacing: 16) { Text("Einstellungen").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("AirPlay-Name").font(.headline); TextField("Name", text: $draft); Button("Namen übernehmen") { receiver.applyName(draft) }.buttonStyle(.borderedProminent); Text("Der Empfänger wird bei einer Namensänderung neu gestartet.").font(.caption).foregroundStyle(.secondary); Divider(); Toggle("Beim Anmelden starten", isOn: Binding(get: {receiver.login}, set: {receiver.setLogin($0)})); Text(receiver.loginNote).font(.caption).foregroundStyle(.secondary) } } }
               }
               private var logs: some View { VStack(alignment: .leading, spacing: 16) { Text("Protokoll").font(.largeTitle.bold()); HStack { Button("Aktualisieren") { receiver.readLog() }; Button("In Finder / Standard-App öffnen") { receiver.openLog() } }; Panel { Text(receiver.logText.isEmpty ? "Keine Meldungen" : receiver.logText).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } } }
-              private var about: some View { VStack(alignment: .leading, spacing: 16) { Text("Über iMac AirPlay").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("Version 2.0 Beta").font(.title2.bold()); Text("Klassischer AirPlay-Audioempfänger für Intel-Macs. Musik bleibt im lokalen Netzwerk. Keine Änderungen an OCLP."); Link("Shairport Sync – Open Source", destination: URL(string: "https://github.com/mikebrady/shairport-sync")!); Button("Lizenzen öffnen") { if let url = Bundle.main.resourceURL?.appendingPathComponent("Licenses") { NSWorkspace.shared.open(url) } } } } } }
+              private var about: some View { VStack(alignment: .leading, spacing: 16) { Text("Über iMac AirPlay").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("Version 2.0.1 Beta").font(.title2.bold()); Text("Klassischer AirPlay-Audioempfänger für Intel-Macs. Musik bleibt im lokalen Netzwerk. Keine Änderungen an OCLP."); Link("Shairport Sync – Open Source", destination: URL(string: "https://github.com/mikebrady/shairport-sync")!); Button("Lizenzen öffnen") { if let url = Bundle.main.resourceURL?.appendingPathComponent("Licenses") { NSWorkspace.shared.open(url) } } } } } }
               private func clock(_ t: Double) -> String { let i = Int(max(0,t)); return String(format:"%d:%02d", i/60, i%60) }
           }
           let app = NSApplication.shared
@@ -492,8 +538,8 @@ jobs:
           <key>CFBundleName</key><string>iMac AirPlay 2</string>
           <key>CFBundleDisplayName</key><string>iMac AirPlay 2</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>2</string>
-          <key>CFBundleShortVersionString</key><string>2.0</string>
+          <key>CFBundleVersion</key><string>3</string>
+          <key>CFBundleShortVersionString</key><string>2.0.1</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>CFBundleIconFile</key><string>AppIcon</string>
           <key>NSLocalNetworkUsageDescription</key><string>Empfängt Musik von AirPlay-Geräten im lokalen Netzwerk.</string>
@@ -728,15 +774,15 @@ jobs:
           grep -i coreaudio "$WORK/version.txt"
           mv "$WORK/iMac AirPlay 2.app" "$APP"
           ln -s /Applications "$WORK/staging/Programme"
-          hdiutil create -volname 'iMac AirPlay 2' -srcfolder "$WORK/staging" -format UDZO -ov "$GITHUB_WORKSPACE/output/iMac-AirPlay-2-Intel-Ventura.dmg"
-          hdiutil verify "$GITHUB_WORKSPACE/output/iMac-AirPlay-2-Intel-Ventura.dmg"
+          hdiutil create -volname 'iMac AirPlay 2' -srcfolder "$WORK/staging" -format UDZO -ov "$GITHUB_WORKSPACE/output/iMac-AirPlay-2.0.1-Intel-Ventura.dmg"
+          hdiutil verify "$GITHUB_WORKSPACE/output/iMac-AirPlay-2.0.1-Intel-Ventura.dmg"
           mkdir -p "$GITHUB_WORKSPACE/output/Quellcode"
           cp "$WORK/sources/"*.tar.* "$WORK/shairport.tar.gz" "$WORK/main.swift" "$WORK/bundle.py" "$WORK/verify.py" "$GITHUB_WORKSPACE/output/Quellcode/"
           cp "$GITHUB_WORKSPACE/.github/workflows/build-v2.yml" "$GITHUB_WORKSPACE/output/Quellcode/"
       - name: DMG und Quellcode bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: iMac-AirPlay-2-Intel-Ventura
+          name: iMac-AirPlay-2.0.1-Intel-Ventura
           path: output/
           if-no-files-found: error
           retention-days: 7
