@@ -9,18 +9,58 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Intel-App und DMG bauen
+      - name: Homebrew-Abhaengigkeiten vorbereiten
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_DOWNLOAD_CONCURRENCY: '1'
         run: |
           set -euxo pipefail
           [[ "$(uname -m)" == x86_64 ]]
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          brew install autoconf automake pkgconf popt libconfig openssl@3
+          mkdir -p "$(brew --prefix)/var/homebrew/locks"
+          for dep in autoconf automake pkgconf popt libconfig openssl@3; do
+            if [[ -z "$(brew list --versions "$dep" || true)" ]]; then
+              installed=0
+              for attempt in 1 2 3; do
+                if brew install --formula "$dep"; then
+                  installed=1
+                  break
+                fi
+                if [[ "$attempt" != 3 ]]; then
+                  sleep "$((attempt * 15))"
+                fi
+              done
+              [[ "$installed" == 1 ]]
+            fi
+            brew list --versions "$dep"
+          done
+          for dep in autoconf automake pkgconf; do
+            echo "$(brew --prefix "$dep")/bin" >> "$GITHUB_PATH"
+          done
+      - name: FFmpeg-Cache wiederherstellen
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/imac-airplay/ffmpeg
+            ${{ runner.temp }}/imac-airplay/ffmpeg.tar.xz
+            ${{ runner.temp }}/imac-airplay/FFmpeg-LGPL.txt
+          key: ffmpeg-8.1.2-tahoe-intel-audio-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: FFmpeg kompilieren oder aus Cache verwenden
+        shell: bash
+        run: |
+          set -euxo pipefail
           WORK="$RUNNER_TEMP/imac-airplay"
-          mkdir -p "$WORK" "$GITHUB_WORKSPACE/output"
+          mkdir -p "$WORK"
           cd "$WORK"
+          if [[ -f ffmpeg/lib/pkgconfig/libavcodec.pc && -f ffmpeg.tar.xz && -f FFmpeg-LGPL.txt ]] && grep -Fxq "prefix=$WORK/ffmpeg" ffmpeg/lib/pkgconfig/libavcodec.pc && lipo ffmpeg/lib/libavcodec.dylib -verify_arch x86_64; then
+            echo 'FFmpeg bereits vorhanden.'
+            exit 0
+          fi
           # Build FFmpeg's audio decoder libraries locally on the cloud runner.
-          curl --fail --location --retry 3 https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz -o ffmpeg.tar.xz
+          curl --fail --location --retry 5 --connect-timeout 30 https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz -o ffmpeg.tar.xz
           tar xf ffmpeg.tar.xz
           cd ffmpeg-8.1.2
           ./configure --prefix="$WORK/ffmpeg" --install-name-dir="$WORK/ffmpeg/lib" \
@@ -31,20 +71,39 @@ jobs:
             --disable-avdevice --disable-avfilter --disable-swscale
           make -j"$(sysctl -n hw.ncpu)"
           make install
+          cp COPYING.LGPLv2.1 "$WORK/FFmpeg-LGPL.txt"
+      - name: FFmpeg-Cache speichern
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/imac-airplay/ffmpeg
+            ${{ runner.temp }}/imac-airplay/ffmpeg.tar.xz
+            ${{ runner.temp }}/imac-airplay/FFmpeg-LGPL.txt
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - name: Intel-App und DMG bauen
+        shell: bash
+        run: |
+          set -euxo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          WORK="$RUNNER_TEMP/imac-airplay"
+          mkdir -p "$WORK" "$GITHUB_WORKSPACE/output"
           cd "$WORK"
-          curl --fail --location --retry 3 https://github.com/mikebrady/shairport-sync/archive/refs/tags/5.6.3.tar.gz -o shairport.tar.gz
+          curl --fail --location --retry 5 --connect-timeout 30 https://github.com/mikebrady/shairport-sync/archive/refs/tags/5.6.3.tar.gz -o shairport.tar.gz
           echo '670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e  shairport.tar.gz' | shasum -a 256 -c -
           tar xf shairport.tar.gz
           cd shairport-sync-5.6.3
           export PKG_CONFIG_PATH="$WORK/ffmpeg/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix popt)/lib/pkgconfig:$(brew --prefix libconfig)/lib/pkgconfig"
+          pkg-config --modversion openssl popt libconfig libavcodec
           autoreconf -fi
-          LDFLAGS="-Wl,-headerpad_max_install_names" ./configure --with-os=darwin --with-dns_sd --with-ssl=openssl --with-coreaudio --with-ffmpeg
+          CPPFLAGS="-I$(brew --prefix openssl@3)/include" LDFLAGS="-Wl,-headerpad_max_install_names" ./configure --with-os=darwin --with-dns_sd --with-ssl=openssl --with-coreaudio --with-ffmpeg
           make -j"$(sysctl -n hw.ncpu)"
           APP="$WORK/staging/iMac AirPlay.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
           cp shairport-sync "$APP/Contents/MacOS/"
           cp LICENSE* "$APP/Contents/Resources/Licenses/" || true
-          cp "$WORK/ffmpeg-8.1.2/COPYING.LGPLv2.1" "$APP/Contents/Resources/Licenses/FFmpeg-LGPL.txt"
+          cp "$WORK/FFmpeg-LGPL.txt" "$APP/Contents/Resources/Licenses/FFmpeg-LGPL.txt"
           for dep in popt libconfig openssl@3; do
             mkdir -p "$APP/Contents/Resources/Licenses/$dep"
             find -L "$(brew --prefix "$dep")" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' \) -exec cp {} "$APP/Contents/Resources/Licenses/$dep/" \;
