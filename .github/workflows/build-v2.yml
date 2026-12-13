@@ -1,0 +1,717 @@
+name: iMac AirPlay 2 Beta – Intel Ventura
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_DOWNLOAD_CONCURRENCY: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build-Werkzeuge vorbereiten
+        shell: bash
+        run: |
+          set -euxo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          mkdir -p "$(brew --prefix)/var/homebrew/locks"
+          for dep in autoconf automake pkgconf libtool; do
+            if [[ -z "$(brew list --versions "$dep" || true)" ]]; then
+              for attempt in 1 2 3; do
+                if brew install --formula "$dep"; then break; fi
+                if [[ "$attempt" == 3 ]]; then exit 1; fi
+                sleep "$((attempt * 15))"
+              done
+            fi
+            echo "$(brew --prefix "$dep")/bin" >> "$GITHUB_PATH"
+          done
+          xcodebuild -version
+      - name: Cache fuer Ventura-Bibliotheken laden
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/imac-airplay-v2/deps
+            ${{ runner.temp }}/imac-airplay-v2/ffmpeg
+            ${{ runner.temp }}/imac-airplay-v2/sources
+          key: airplay2-ventura-x64-ffmpeg812-popt119-libconfig183-openssl3510-v1
+      - name: Bibliotheken mit macOS 13 als Mindestziel bauen
+        shell: bash
+        run: |
+          set -euxo pipefail
+          WORK="$RUNNER_TEMP/imac-airplay-v2"
+          PREFIX="$WORK/deps"
+          mkdir -p "$WORK/sources" "$PREFIX"
+          cd "$WORK"
+          if [[ -f deps/.complete && -f ffmpeg/lib/pkgconfig/libavcodec.pc && -f deps/lib/pkgconfig/libconfig.pc ]] && grep -Fxq "prefix=$WORK/ffmpeg" ffmpeg/lib/pkgconfig/libavcodec.pc; then
+            echo 'Ventura-Bibliotheken aus Cache.'
+            exit 0
+          fi
+          rm -rf "$PREFIX" "$WORK/ffmpeg"
+          mkdir -p "$PREFIX"
+          export CC=clang CXX=clang++
+          export CFLAGS="-O2 -mmacosx-version-min=13.0" CXXFLAGS="-O2 -mmacosx-version-min=13.0"
+          export LDFLAGS="-mmacosx-version-min=13.0 -Wl,-headerpad_max_install_names"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          jobs="$(sysctl -n hw.ncpu)"
+          fetch() { curl --fail --location --retry 5 --connect-timeout 30 "$1" -o "$WORK/sources/$2"; }
+          fetch https://ftp.osuosl.org/pub/rpm/popt/releases/popt-1.x/popt-1.19.tar.gz popt.tar.gz
+          tar xf sources/popt.tar.gz
+          (cd popt-1.19; ./configure --prefix="$PREFIX" --disable-nls --enable-shared --disable-static; make -j"$jobs"; make install)
+          fetch https://hyperrealm.github.io/libconfig/dist/libconfig-1.8.3.tar.gz libconfig.tar.gz
+          tar xf sources/libconfig.tar.gz
+          (cd libconfig-1.8.3; ./configure --prefix="$PREFIX" --enable-shared --disable-static; make -j"$jobs"; make install)
+          fetch https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz openssl.tar.gz
+          tar xf sources/openssl.tar.gz
+          (cd openssl-3.5.10; ./Configure darwin64-x86_64-cc --prefix="$PREFIX" --libdir=lib no-shared no-module no-tests -mmacosx-version-min=13.0; make -j"$jobs"; make install_sw)
+          fetch https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz ffmpeg.tar.xz
+          tar xf sources/ffmpeg.tar.xz
+          (cd ffmpeg-8.1.2; ./configure --prefix="$WORK/ffmpeg" --install-name-dir="$WORK/ffmpeg/lib" \
+            --extra-cflags="-mmacosx-version-min=13.0" --extra-ldflags="-mmacosx-version-min=13.0 -Wl,-headerpad_max_install_names" \
+            --enable-shared --disable-static --disable-programs --disable-doc \
+            --disable-autodetect --disable-network --disable-x86asm --disable-everything \
+            --enable-decoder=alac,aac --enable-parser=aac --enable-protocol=file \
+            --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
+            --disable-avdevice --disable-avfilter --disable-swscale; make -j"$jobs"; make install)
+          mkdir -p "$WORK/sources/licenses"
+          cp ffmpeg-8.1.2/COPYING.LGPLv2.1 "$WORK/sources/licenses/FFmpeg-LGPL.txt"
+          cp popt-1.19/COPYING "$WORK/sources/licenses/popt.txt"
+          cp libconfig-1.8.3/COPYING.LIB "$WORK/sources/licenses/libconfig.txt" || cp libconfig-1.8.3/COPYING "$WORK/sources/licenses/libconfig.txt"
+          cp openssl-3.5.10/LICENSE.txt "$WORK/sources/licenses/OpenSSL.txt"
+          touch "$PREFIX/.complete"
+      - name: Ventura-Bibliotheken speichern
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/imac-airplay-v2/deps
+            ${{ runner.temp }}/imac-airplay-v2/ffmpeg
+            ${{ runner.temp }}/imac-airplay-v2/sources
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: AirPlay 2.0 Beta und DMG bauen (klassischer AirPlay-Empfang)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          WORK="$RUNNER_TEMP/imac-airplay-v2"
+          PREFIX="$WORK/deps"
+          mkdir -p "$WORK" "$GITHUB_WORKSPACE/output"
+          cd "$WORK"
+          curl --fail --location --retry 5 --connect-timeout 30 https://github.com/mikebrady/shairport-sync/archive/refs/tags/5.6.3.tar.gz -o shairport.tar.gz
+          echo '670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e  shairport.tar.gz' | shasum -a 256 -c -
+          tar xf shairport.tar.gz
+          cd shairport-sync-5.6.3
+          export PKG_CONFIG_LIBDIR="$WORK/ffmpeg/lib/pkgconfig:$PREFIX/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+          export CC=clang CXX=clang++
+          export CFLAGS="-O2 -mmacosx-version-min=13.0" CXXFLAGS="-O2 -mmacosx-version-min=13.0"
+          export CPPFLAGS="-I$PREFIX/include"
+          export LDFLAGS="-L$PREFIX/lib -mmacosx-version-min=13.0 -Wl,-headerpad_max_install_names"
+          pkg-config --modversion openssl popt libconfig libavcodec
+          autoreconf -fi
+          ./configure --with-os=darwin --with-dns_sd --with-ssl=openssl --with-coreaudio --with-ffmpeg --with-metadata --with-metadata-pipe
+          make -j"$(sysctl -n hw.ncpu)"
+          APP="$WORK/staging/iMac AirPlay 2.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
+          cp shairport-sync "$APP/Contents/MacOS/"
+          cp LICENSE* "$APP/Contents/Resources/Licenses/" || true
+          cp "$WORK/sources/licenses/"*.txt "$APP/Contents/Resources/Licenses/"
+          cd "$WORK"
+          cat > main.swift <<'SWIFT'
+          import AppKit
+          import SwiftUI
+          import Foundation
+          import CoreAudio
+          import AudioToolbox
+          import ServiceManagement
+          import Darwin
+
+          // Shairport Sync's private FIFO carries XML-like records with base64 payloads.
+          final class MetadataFeed {
+              private var source: DispatchSourceRead?
+              private let queue = DispatchQueue(label: "local.imac.airplay.metadata")
+              private var pending = Data()
+              private let directory: URL
+              let path: String
+              init(onItem: @escaping (String, String, Data) -> Void) throws {
+                  directory = FileManager.default.temporaryDirectory.appendingPathComponent("iMacAirPlay-" + UUID().uuidString)
+                  path = directory.appendingPathComponent("metadata").path
+                  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                  guard mkfifo(path, 0o600) == 0 else { try? FileManager.default.removeItem(at: directory); throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                  let fd = Darwin.open(path, O_RDWR | O_NONBLOCK)
+                  guard fd >= 0 else { try? FileManager.default.removeItem(at: directory); throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                  let s = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                  s.setEventHandler { [weak self] in
+                      guard let self = self else { return }
+                      var bytes = [UInt8](repeating: 0, count: 65536)
+                      while true {
+                          let n = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+                          if n <= 0 { break }
+                          self.pending.append(contentsOf: bytes.prefix(n))
+                          self.parse(onItem)
+                      }
+                  }
+                  s.setCancelHandler { Darwin.close(fd) }
+                  source = s
+                  s.resume()
+              }
+              private func parse(_ callback: @escaping (String, String, Data) -> Void) {
+                  let end = Data("</item>".utf8), start = Data("<item>".utf8)
+                  while let last = pending.range(of: end) {
+                      let record = pending.subdata(in: pending.startIndex..<last.upperBound)
+                      pending.removeSubrange(pending.startIndex..<last.upperBound)
+                      guard let first = record.range(of: start), let xml = String(data: record[first.lowerBound...], encoding: .utf8) else { continue }
+                      func tag(_ key: String) -> String? {
+                          guard let a = xml.range(of: "<\(key)>"), let b = xml.range(of: "</\(key)>", range: a.upperBound..<xml.endIndex) else { return nil }
+                          return String(xml[a.upperBound..<b.lowerBound])
+                      }
+                      func fourCC(_ hex: String) -> String? {
+                          guard let value = UInt32(hex.trimmingCharacters(in: .whitespacesAndNewlines), radix: 16) else { return nil }
+                          return String(bytes: [UInt8(truncatingIfNeeded: value >> 24), UInt8(truncatingIfNeeded: value >> 16), UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)], encoding: .ascii)
+                      }
+                      guard let t = tag("type").flatMap(fourCC), let c = tag("code").flatMap(fourCC), let n = tag("length").flatMap(Int.init), n >= 0, n <= 16_000_000 else { continue }
+                      var payload = Data()
+                      if n > 0 {
+                          guard let a = xml.range(of: "<data"), let b = xml.range(of: ">", range: a.upperBound..<xml.endIndex), let z = xml.range(of: "</data>", range: b.upperBound..<xml.endIndex), let d = Data(base64Encoded: String(xml[b.upperBound..<z.lowerBound]), options: .ignoreUnknownCharacters), d.count == n else { continue }
+                          payload = d
+                      }
+                      DispatchQueue.main.async { callback(t, c, payload) }
+                  }
+                  if pending.count > 24_000_000 { pending.removeAll() }
+              }
+              func close() { source?.cancel(); source = nil; try? FileManager.default.removeItem(at: directory) }
+              deinit { close() }
+          }
+
+          struct OutputDevice: Identifiable, Hashable { let id: AudioDeviceID; let name: String }
+          final class Sound: ObservableObject {
+              @Published var devices: [OutputDevice] = []
+              @Published var selected: AudioDeviceID = 0
+              @Published var volume: Double = 0
+              @Published var adjustable = false
+              private var timer: Timer?
+              private func addr(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, _ element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
+                  AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+              }
+              init() { refresh(); timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() } }
+              deinit { timer?.invalidate() }
+              func refresh() {
+                  let system = AudioObjectID(kAudioObjectSystemObject)
+                  var a = addr(kAudioHardwarePropertyDevices), size: UInt32 = 0
+                  var list: [OutputDevice] = []
+                  if AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 {
+                      var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+                      let rc = ids.withUnsafeMutableBytes { AudioObjectGetPropertyData(system, &a, 0, nil, &size, $0.baseAddress!) }
+                      if rc == noErr {
+                          for id in ids {
+                              var streams = addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput), count: UInt32 = 0
+                              guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &count) == noErr, count > 0 else { continue }
+                              var nameAddr = addr(kAudioObjectPropertyName), name: CFString = "Audio" as CFString
+                              var n = UInt32(MemoryLayout<CFString>.size)
+                              if AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &n, &name) == noErr { list.append(OutputDevice(id: id, name: name as String)) }
+                          }
+                      }
+                  }
+                  devices = list
+                  a = addr(kAudioHardwarePropertyDefaultOutputDevice)
+                  var id: AudioDeviceID = 0; size = UInt32(MemoryLayout<AudioDeviceID>.size)
+                  if AudioObjectGetPropertyData(system, &a, 0, nil, &size, &id) == noErr { selected = id }
+                  let controls = volumeControls()
+                  adjustable = !controls.isEmpty
+                  var values: [Float32] = []
+                  for var c in controls { var v: Float32 = 0; var n = UInt32(MemoryLayout<Float32>.size); if AudioObjectGetPropertyData(selected, &c, 0, nil, &n, &v) == noErr { values.append(v) } }
+                  if !values.isEmpty { volume = Double(values.reduce(0,+)) / Double(values.count) }
+              }
+              private func volumeControls() -> [AudioObjectPropertyAddress] {
+                  guard selected != 0 else { return [] }
+                  func writable(_ a: AudioObjectPropertyAddress) -> Bool {
+                      var a = a; var flag: DarwinBoolean = false
+                      return AudioObjectHasProperty(selected, &a) && AudioObjectIsPropertySettable(selected, &a, &flag) == noErr && flag.boolValue
+                  }
+                  let main = addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput)
+                  if writable(main) { return [main] }
+                  return [1,2].map { addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, UInt32($0)) }.filter(writable)
+              }
+              func setVolume(_ value: Double) {
+                  var v = Float32(max(0,min(1,value)))
+                  for var c in volumeControls() { _ = AudioObjectSetPropertyData(selected, &c, 0, nil, UInt32(MemoryLayout<Float32>.size), &v) }
+                  volume = value
+              }
+              func select(_ id: AudioDeviceID) -> Bool {
+                  var id = id; var a = addr(kAudioHardwarePropertyDefaultOutputDevice)
+                  let ok = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id) == noErr
+                  refresh(); return ok
+              }
+          }
+
+          final class Receiver: NSObject, NSApplicationDelegate, ObservableObject {
+              @Published var running = false
+              @Published var stopping = false
+              @Published var streaming = false
+              @Published var error = ""
+              @Published var name = UserDefaults.standard.string(forKey: "ReceiverName") ?? "iMac 2017"
+              @Published var title = ""
+              @Published var artist = ""
+              @Published var album = ""
+              @Published var sender = ""
+              @Published var art: NSImage?
+              @Published var elapsed: Double? = nil
+              @Published var duration: Double? = nil
+              @Published var login = false
+              @Published var loginNote = ""
+              @Published var logText = ""
+              let sound = Sound()
+              private var process: Process?
+              private var feed: MetadataFeed?
+              private var item: NSStatusItem!
+              private var stateItem = NSMenuItem(title: "Empfänger gestoppt", action: nil, keyEquivalent: "")
+              private var toggleItem = NSMenuItem(title: "Empfänger starten", action: #selector(toggleReceiver), keyEquivalent: "")
+              private var trackItem = NSMenuItem(title: "Kein Stream", action: nil, keyEquivalent: "")
+              private var window: NSWindow?
+              private var restart = false
+              private var generation = UUID()
+              private var lastProgress: Date?
+              private var timer: Timer?
+                  let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/iMac AirPlay 2.log")
+              var status: String { stopping ? "Wird gestoppt …" : streaming ? "Stream läuft" : running ? "Bereit zum Empfangen" : "Empfänger gestoppt" }
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                  item.button?.image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "iMac AirPlay")
+                  item.button?.title = " AirPlay"
+                  let menu = NSMenu(); menu.autoenablesItems = false
+                  stateItem.isEnabled = false; trackItem.isEnabled = false
+                  menu.addItem(stateItem); menu.addItem(trackItem); menu.addItem(.separator())
+                  for m in [NSMenuItem(title: "iMac AirPlay öffnen", action: #selector(showWindow), keyEquivalent: ""), toggleItem, NSMenuItem(title: "Protokoll öffnen", action: #selector(openLog), keyEquivalent: ""), NSMenuItem(title: "Beenden", action: #selector(quit), keyEquivalent: "q")] { m.target = self; menu.addItem(m) }
+                  item.menu = menu
+                  refreshLogin(); start()
+                  timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                      guard let self = self else { return }
+                      if self.streaming, let t = self.lastProgress, let e = self.elapsed, let d = self.duration {
+                          let delta = Date().timeIntervalSince(t)
+                          // Only extrapolate briefly after a fresh progress message.
+                          if delta < 3 { self.elapsed = min(d, e + 1) }
+                      }
+                  }
+                  showWindow()
+              }
+              @objc func showWindow() {
+                  if window == nil {
+                      let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 650), styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
+                      w.title = "iMac AirPlay"; w.minSize = NSSize(width: 780, height: 610); w.isReleasedWhenClosed = false
+                      w.contentView = NSHostingView(rootView: Dashboard(receiver: self, sound: sound))
+                      w.center(); window = w
+                  }
+                  window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+              }
+              func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
+              func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+              private func updateMenu() {
+                  stateItem.title = "\(name) · \(status)"
+                  trackItem.title = title.isEmpty ? "Kein Titel verfügbar" : String((title + (artist.isEmpty ? "" : " — " + artist)).prefix(80))
+                  toggleItem.title = running ? "Empfänger stoppen" : "Empfänger starten"
+                  toggleItem.isEnabled = !stopping
+              }
+              private func clearTrack() { title = ""; artist = ""; album = ""; art = nil; sender = ""; elapsed = nil; duration = nil; lastProgress = nil }
+              private func consume(_ type: String, _ code: String, _ data: Data) {
+                  let text = String(data: data, encoding: .utf8) ?? ""
+                  switch (type, code) {
+                  case ("ssnc", "pbeg"), ("ssnc", "prsm"): streaming = true
+                  case ("ssnc", "pend"): streaming = false; clearTrack()
+                  case ("ssnc", "snam"): sender = text
+                  case ("ssnc", "PICT"): art = NSImage(data: data)
+                  case ("core", "minm"): if title != text { elapsed = nil; duration = nil; lastProgress = nil; art = nil }; title = text
+                  case ("core", "asar"): artist = text
+                  case ("core", "asal"): album = text
+                  case ("ssnc", "prgr"):
+                      let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/").compactMap { UInt32($0) }
+                      if parts.count == 3 {
+                          let total = Double(parts[2] &- parts[0])/44100, current = Double(parts[1] &- parts[0])/44100
+                          if total > 0 && total < 86400 && current <= total { duration = total; elapsed = current; lastProgress = Date() }
+                      }
+                  default: break
+                  }
+                  updateMenu()
+              }
+              @objc func toggleReceiver() { if running { stop() } else { start() } }
+              func stop() { guard let p = process, p.isRunning else { return }; stopping = true; updateMenu(); p.terminate() }
+              func start() {
+                  guard process == nil else { return }
+                  error = ""; clearTrack(); generation = UUID(); let token = generation
+                  do {
+                      guard let binary = Bundle.main.url(forAuxiliaryExecutable: "shairport-sync") else { throw NSError(domain: "iMac AirPlay", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empfängerdatei fehlt."]) }
+                      let f = try MetadataFeed { [weak self] t,c,d in guard let self = self, self.generation == token else { return }; self.consume(t,c,d) }
+                      feed = f
+                      let config = URL(fileURLWithPath: f.path).deletingLastPathComponent().appendingPathComponent("receiver.conf")
+                      let escaped = f.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                      try "general = { name = \"iMac 2017\"; };\nmetadata = { enabled = \"yes\"; include_cover_art = \"yes\"; pipe_name = \"\(escaped)\"; };\n".write(to: config, atomically: true, encoding: .utf8)
+                      try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                      try Data().write(to: logURL, options: .atomic)
+                      let log = try FileHandle(forWritingTo: logURL)
+                      defer { try? log.close() }
+                      let p = Process(); p.executableURL = binary
+                      p.arguments = ["-c", config.path, "-a", name, "-o", "coreaudio", "-p", "7001"]
+                      p.standardOutput = log; p.standardError = log; p.standardInput = FileHandle.nullDevice
+                      p.terminationHandler = { [weak self] ended in DispatchQueue.main.async {
+                          guard let self = self, self.process === ended else { return }
+                          self.generation = UUID(); self.process = nil; self.feed?.close(); self.feed = nil
+                          self.running = false; self.streaming = false; self.clearTrack()
+                          if !self.stopping { self.error = "Empfänger beendet (Code \(ended.terminationStatus)). Bitte Protokoll prüfen." }
+                          self.stopping = false; self.updateMenu()
+                          if self.restart { self.restart = false; self.start() }
+                      } }
+                      try p.run(); process = p; running = true; stopping = false
+                  } catch { feed?.close(); feed = nil; self.error = error.localizedDescription; running = false }
+                  updateMenu()
+              }
+              func applyName(_ value: String) {
+                  let clean = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(50))
+                  guard !clean.isEmpty, clean != name else { return }
+                  name = clean; UserDefaults.standard.set(name, forKey: "ReceiverName")
+                  if running { restart = true; stop() } else { updateMenu() }
+              }
+              func selectOutput(_ id: AudioDeviceID) {
+                  if sound.select(id) { if running { restart = true; stop() } } else { error = "Audioausgabe konnte nicht geändert werden." }
+              }
+              func refreshLogin() { login = SMAppService.mainApp.status == .enabled; loginNote = SMAppService.mainApp.status == .requiresApproval ? "Bitte in Systemeinstellungen → Allgemein → Anmeldeobjekte bestätigen." : "" }
+              func setLogin(_ enable: Bool) {
+                  do { if enable { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }; refreshLogin() }
+                  catch { refreshLogin(); loginNote = error.localizedDescription }
+              }
+              func readLog() {
+                  if let handle = try? FileHandle(forReadingFrom: logURL) { defer { try? handle.close() }; let end = (try? handle.seekToEnd()) ?? 0; try? handle.seek(toOffset: end > 32768 ? end - 32768 : 0); let bytes = (try? handle.readToEnd()) ?? Data(); logText = String(decoding: bytes, as: UTF8.self) } else { logText = "Noch kein Protokoll vorhanden." }
+              }
+              @objc func openLog() { NSWorkspace.shared.open(logURL) }
+              @objc private func quit() { NSApp.terminate(nil) }
+              func applicationWillTerminate(_ notification: Notification) { if let p = process, p.isRunning { p.terminate() }; feed?.close(); timer?.invalidate() }
+          }
+
+          struct Panel<Content: View>: View {
+              let content: Content
+              init(@ViewBuilder content: () -> Content) { self.content = content() }
+              var body: some View { content.padding(20).frame(maxWidth: .infinity, alignment: .leading).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20)).overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Color.primary.opacity(0.08))) }
+          }
+          struct Dashboard: View {
+              @ObservedObject var receiver: Receiver
+              @ObservedObject var sound: Sound
+              @State private var page = "Empfänger"
+              @State private var draft = ""
+              private let sections = [("Empfänger","airplayaudio"),("Einstellungen","gearshape"),("Protokoll","doc.text"),("Über","info.circle")]
+              var body: some View {
+                  HStack(spacing: 0) {
+                      sidebar
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 16) {
+                              if page == "Empfänger" { overview }
+                              else if page == "Einstellungen" { settings }
+                              else if page == "Protokoll" { logs }
+                              else { about }
+                              if !receiver.error.isEmpty { Label(receiver.error, systemImage: "exclamationmark.triangle").font(.callout).foregroundColor(.orange) }
+                              Text("Version 2.0 Beta · AirPlay Audio · Powered by Shairport Sync").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                          }.padding(24).frame(maxWidth: 850)
+                      }.background(LinearGradient(colors: [Color.accentColor.opacity(0.10), Color(nsColor: .windowBackgroundColor)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                  }.frame(minWidth: 780, minHeight: 610).onAppear { draft = receiver.name }
+              }
+              private var sidebar: some View {
+                  VStack(alignment: .leading, spacing: 10) {
+                      VStack(spacing: 10) {
+                          if let icon = NSImage(named: NSImage.Name("AppIcon")) { Image(nsImage: icon).resizable().frame(width: 78,height: 78) }
+                          else { Image(systemName: "airplayaudio").font(.system(size: 43)).foregroundStyle(.blue) }
+                          Text("iMac AirPlay").font(.title2.bold())
+                          Text("Wireless Audio Receiver").font(.caption).foregroundStyle(.secondary)
+                      }.frame(maxWidth: .infinity).padding(.bottom, 24)
+                      ForEach(sections.indices, id: \.self) { index in
+                          let section = sections[index]
+                          Button { page = section.0; if page == "Protokoll" { receiver.readLog() }; if page == "Einstellungen" { receiver.refreshLogin(); draft = receiver.name } } label: {
+                              Label(section.0, systemImage: section.1).font(.system(size: 15, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading).padding(10).foregroundStyle(page == section.0 ? Color.white : Color.primary).background(page == section.0 ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                          }.buttonStyle(.plain)
+                      }
+                      Spacer()
+                      VStack(spacing: 8) { Image(systemName: "desktopcomputer").font(.system(size: 32)).foregroundStyle(.secondary); Text(Host.current().localizedName ?? "Mac").font(.headline).lineLimit(1); Text("macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)").font(.caption).foregroundStyle(.secondary) }.frame(maxWidth: .infinity)
+                  }.padding(18).frame(width: 218).frame(maxHeight: .infinity).background(.regularMaterial)
+              }
+              private var overview: some View {
+                  VStack(alignment: .leading, spacing: 16) {
+                      HStack(spacing: 16) {
+                          Image(systemName: receiver.running ? "airplayaudio" : "power").font(.system(size: 38, weight: .medium)).foregroundStyle(receiver.running ? Color.green : Color.secondary)
+                          VStack(alignment: .leading, spacing: 5) { Text(receiver.status).font(.system(size: 25, weight: .bold)); Text(receiver.streaming ? "Audio wird über AirPlay empfangen" : receiver.running ? "Wähle \(receiver.name) auf deinem iPhone." : "Starte den Empfänger, um Musik abzuspielen.").foregroundStyle(.secondary) }
+                          Spacer()
+                      }.padding(22).background((receiver.running ? Color.green : Color.gray).opacity(0.13), in: RoundedRectangle(cornerRadius: 20))
+                      Panel {
+                          HStack(spacing: 18) {
+                              Group { if let art = receiver.art { Image(nsImage: art).resizable().scaledToFit() } else { ZStack { RoundedRectangle(cornerRadius: 14).fill(LinearGradient(colors: [.blue.opacity(0.7), .indigo.opacity(0.8)], startPoint: .topLeading, endPoint: .bottomTrailing)); Image(systemName: "music.note").font(.system(size: 42)).foregroundStyle(.white) } } }.frame(width: 112,height: 112).clipShape(RoundedRectangle(cornerRadius: 14))
+                              VStack(alignment: .leading, spacing: 7) {
+                                  Text(receiver.sender.isEmpty ? "AirPlay Audio" : receiver.sender).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                  Text(receiver.title.isEmpty ? (receiver.streaming ? "Musik wird empfangen" : "Keine Wiedergabe") : receiver.title).font(.title2.bold()).lineLimit(2)
+                                  Text(receiver.artist.isEmpty ? (receiver.streaming ? "Keine Titelinformationen verfügbar" : "Starte Musik auf deinem iPhone") : receiver.artist).foregroundStyle(.secondary).lineLimit(2)
+                                  if !receiver.album.isEmpty { Text(receiver.album).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                                  if let e = receiver.elapsed, let d = receiver.duration, d > 0 { ProgressView(value: min(e,d), total: d); HStack { Text(clock(e)); Spacer(); Text(clock(d)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                              }.frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                      }
+                      Panel {
+                          VStack(alignment: .leading, spacing: 16) {
+                              HStack { Text("AirPlay-Gerätename"); Spacer(); Text(receiver.name).fontWeight(.semibold); Button { page = "Einstellungen"; draft = receiver.name } label: { Image(systemName: "pencil") }.buttonStyle(.borderless) }
+                              Divider()
+                              HStack { Text("Audioausgabe"); Spacer(); Picker("", selection: Binding(get: {sound.selected}, set: {receiver.selectOutput($0)})) { ForEach(sound.devices) { Text($0.name).tag($0.id) }; if !sound.devices.contains(where: {$0.id == sound.selected}) { Text("Standardausgabe").tag(sound.selected) } }.labelsHidden().frame(maxWidth: 260) }
+                              HStack { Image(systemName: "speaker.wave.1"); Slider(value: Binding(get: {sound.volume}, set: {sound.setVolume($0)}), in: 0...1).disabled(!sound.adjustable); Image(systemName: "speaker.wave.3"); Text(sound.adjustable ? "\(Int(sound.volume*100)) %" : "—").font(.caption.monospacedDigit()).frame(width: 45) }
+                              Text("Systemlautstärke und Standard-Audioausgabe des Macs").font(.caption).foregroundStyle(.secondary)
+                              HStack(spacing: 12) {
+                                  Button { receiver.start() } label: { Label("Empfänger starten", systemImage: "play.fill").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).controlSize(.large).disabled(receiver.running || receiver.stopping)
+                                  Button { receiver.stop() } label: { Label("Empfänger stoppen", systemImage: "stop.fill").frame(maxWidth: .infinity) }.buttonStyle(.bordered).controlSize(.large).disabled(!receiver.running || receiver.stopping)
+                              }
+                              Toggle("Automatisch beim Anmelden starten", isOn: Binding(get: {receiver.login}, set: {receiver.setLogin($0)}))
+                              if !receiver.loginNote.isEmpty { Text(receiver.loginNote).font(.caption).foregroundStyle(.secondary) }
+                          }
+                      }
+                  }
+              }
+              private var settings: some View {
+                  VStack(alignment: .leading, spacing: 16) { Text("Einstellungen").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("AirPlay-Name").font(.headline); TextField("Name", text: $draft); Button("Namen übernehmen") { receiver.applyName(draft) }.buttonStyle(.borderedProminent); Text("Der Empfänger wird bei einer Namensänderung neu gestartet.").font(.caption).foregroundStyle(.secondary); Divider(); Toggle("Beim Anmelden starten", isOn: Binding(get: {receiver.login}, set: {receiver.setLogin($0)})); Text(receiver.loginNote).font(.caption).foregroundStyle(.secondary) } } }
+              }
+              private var logs: some View { VStack(alignment: .leading, spacing: 16) { Text("Protokoll").font(.largeTitle.bold()); HStack { Button("Aktualisieren") { receiver.readLog() }; Button("In Finder / Standard-App öffnen") { receiver.openLog() } }; Panel { Text(receiver.logText.isEmpty ? "Keine Meldungen" : receiver.logText).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } } }
+              private var about: some View { VStack(alignment: .leading, spacing: 16) { Text("Über iMac AirPlay").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("Version 2.0 Beta").font(.title2.bold()); Text("Klassischer AirPlay-Audioempfänger für Intel-Macs. Musik bleibt im lokalen Netzwerk. Keine Änderungen an OCLP."); Link("Shairport Sync – Open Source", destination: URL(string: "https://github.com/mikebrady/shairport-sync")!); Button("Lizenzen öffnen") { if let url = Bundle.main.resourceURL?.appendingPathComponent("Licenses") { NSWorkspace.shared.open(url) } } } } } }
+              private func clock(_ t: Double) -> String { let i = Int(max(0,t)); return String(format:"%d:%02d", i/60, i%60) }
+          }
+          let app = NSApplication.shared
+          let delegate = Receiver()
+          app.delegate = delegate
+          app.setActivationPolicy(.regular)
+          app.run()
+          SWIFT
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>iMacAirPlay</string>
+          <key>CFBundleIdentifier</key><string>local.imac.airplayreceiver.v2</string>
+          <key>CFBundleName</key><string>iMac AirPlay 2</string>
+          <key>CFBundleDisplayName</key><string>iMac AirPlay 2</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>2</string>
+          <key>CFBundleShortVersionString</key><string>2.0</string>
+          <key>LSMinimumSystemVersion</key><string>13.0</string>
+          <key>CFBundleIconFile</key><string>AppIcon</string>
+          <key>NSLocalNetworkUsageDescription</key><string>Empfängt Musik von AirPlay-Geräten im lokalen Netzwerk.</string>
+          <key>NSBonjourServices</key><array><string>_raop._tcp</string><string>_airplay._tcp</string></array>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          mkdir -p AppIcon.iconset
+          base64 -D > AppIcon.png <<'ICON'
+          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
+          ICON
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" AppIcon.png --out "AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
+            double=$((size*2))
+            sips -z "$double" "$double" AppIcon.png --out "AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+          cat > bundle.py <<'PYTHON'
+          import os, re, shutil, subprocess, sys
+          from pathlib import Path
+          app = Path(sys.argv[1]).resolve()
+          receiver = app / "Contents/MacOS/shairport-sync"
+          frameworks = app / "Contents/Frameworks"
+          frameworks.mkdir(exist_ok=True)
+
+          def out(*args):
+              return subprocess.check_output(args, text=True)
+
+          def deps(path):
+              return [line.strip().split(" (compatibility version", 1)[0] for line in out("otool", "-L", str(path)).splitlines()[1:] if line.strip()]
+
+          def rpaths(path):
+              lines = out("otool", "-l", str(path)).splitlines()
+              return [re.match(r"\s*path (.+) \(offset \d+\)", lines[i+2]).group(1)
+                      for i, line in enumerate(lines) if line.strip() == "cmd LC_RPATH"]
+
+          def resolve(name, original):
+              def expand(s):
+                  return s.replace("@loader_path", str(original.parent)).replace("@executable_path", str(receiver.parent))
+              if name.startswith("@rpath/"):
+                  for root in rpaths(original) + rpaths(receiver):
+                      p = Path(expand(root)) / name[len("@rpath/"):]
+                      if p.exists(): return p.resolve()
+                  raise RuntimeError(f"Unresolved @rpath: {name} ({original})")
+              p = Path(expand(name))
+              if not p.is_file(): raise RuntimeError(f"Missing library: {name} ({original})")
+              return p.resolve()
+
+          queue = [(receiver, receiver)]
+          copied = {}
+          while queue:
+              original, target = queue.pop(0)
+              dylib = target != receiver
+              old_deps = deps(original)
+              # otool -L lists a dylib's own install name first.
+              if dylib:
+                  old_deps = old_deps[1:]
+                  subprocess.check_call(["install_name_tool", "-id", "@loader_path/" + target.name, str(target)])
+              for name in old_deps:
+                  if name.startswith(("/usr/lib/", "/System/Library/")): continue
+                  src = resolve(name, original)
+                  dest = frameworks / src.name
+                  if dest.name in copied and copied[dest.name] != src:
+                      raise RuntimeError(f"Library name collision: {src}")
+                  if dest.name not in copied:
+                      shutil.copy2(src, dest)
+                      dest.chmod(0o755)
+                      copied[dest.name] = src
+                      queue.append((src, dest))
+                  relative = "@loader_path/" + ("" if dylib else "../Frameworks/") + dest.name
+                  subprocess.check_call(["install_name_tool", "-change", name, relative, str(target)])
+          for target in [receiver, *frameworks.iterdir()]:
+              subprocess.check_call(["lipo", str(target), "-verify_arch", "x86_64"])
+              for name in deps(target):
+                  if not name.startswith(("/usr/lib/", "/System/Library/", "@loader_path/")):
+                      raise RuntimeError(f"Non-portable dependency: {name} ({target})")
+              subprocess.check_call(["codesign", "--force", "--sign", "-", str(target)])
+          PYTHON
+          python3 bundle.py "$APP"
+          xcrun swiftc -swift-version 5 -target x86_64-apple-macos13.0 -O main.swift -o "$APP/Contents/MacOS/iMacAirPlay"
+          plutil -lint "$APP/Contents/Info.plist"
+          # Reject any embedded binary with a deployment target above Ventura.
+          cat > verify.py <<'PYTHON'
+          import pathlib, subprocess, re, sys
+          app = pathlib.Path(sys.argv[1])
+          for path in [*app.joinpath('Contents/MacOS').iterdir(), *app.joinpath('Contents/Frameworks').iterdir()]:
+              subprocess.check_call(['lipo', str(path), '-verify_arch', 'x86_64'])
+              text = subprocess.check_output(['vtool', '-show-build', str(path)], text=True)
+              versions = re.findall(r'(?m)^\s*(?:minos|version)\s+(\d+(?:\.\d+)+)\s*$', text)
+              print(path.name, versions, flush=True)
+              if not versions or any((tuple(map(int, v.split('.'))) + (0, 0))[:3] > (13, 0, 0) for v in versions):
+                  raise SystemExit(f'Ventura-Ziel nicht erfuellt: {path.name}: {versions}')
+          PYTHON
+          python3 verify.py "$APP"
+          codesign --force --sign - "$APP/Contents/MacOS/iMacAirPlay"
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          mv "$APP" "$WORK/iMac AirPlay 2.app"
+          "$WORK/iMac AirPlay 2.app/Contents/MacOS/shairport-sync" -V 2>&1 | tee "$WORK/version.txt"
+          grep -i coreaudio "$WORK/version.txt"
+          mv "$WORK/iMac AirPlay 2.app" "$APP"
+          ln -s /Applications "$WORK/staging/Programme"
+          hdiutil create -volname 'iMac AirPlay 2' -srcfolder "$WORK/staging" -format UDZO -ov "$GITHUB_WORKSPACE/output/iMac-AirPlay-2-Intel-Ventura.dmg"
+          hdiutil verify "$GITHUB_WORKSPACE/output/iMac-AirPlay-2-Intel-Ventura.dmg"
+          mkdir -p "$GITHUB_WORKSPACE/output/Quellcode"
+          cp "$WORK/sources/"*.tar.* "$WORK/shairport.tar.gz" "$WORK/main.swift" "$WORK/bundle.py" "$WORK/verify.py" "$GITHUB_WORKSPACE/output/Quellcode/"
+          cp "$GITHUB_WORKSPACE/.github/workflows/build-v2.yml" "$GITHUB_WORKSPACE/output/Quellcode/"
+      - name: DMG und Quellcode bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: iMac-AirPlay-2-Intel-Ventura
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
