@@ -685,13 +685,38 @@ jobs:
           # Reject any embedded binary with a deployment target above Ventura.
           cat > verify.py <<'PYTHON'
           import pathlib, subprocess, re, sys
+
+          def minimum_versions(text):
+              versions = []
+              for block in re.split(r'(?m)^[ \t]*Load command \d+[ \t]*$', text):
+                  command = re.search(r'(?m)^[ \t]*cmd[ \t]+(\S+)[ \t]*$', block)
+                  if not command:
+                      continue
+                  if command[1] == 'LC_BUILD_VERSION':
+                      platform = re.search(r'(?m)^[ \t]*platform[ \t]+(\S+)[ \t]*$', block)
+                      if not platform or platform[1].lower() not in ('macos', 'macosx', '1'):
+                          raise ValueError(f'Unexpected build platform: {block}')
+                      field = 'minos'
+                  elif command[1] == 'LC_VERSION_MIN_MACOSX':
+                      field = 'version'
+                  else:
+                      continue
+                  match = re.search(r'(?m)^[ \t]*' + field + r'[ \t]+(\d+(?:\.\d+){0,2})[ \t]*$', block)
+                  if not match:
+                      raise ValueError(f'Missing minimum OS: {block}')
+                  versions.append(match[1])
+              return versions
+
+          def supports_ventura(versions):
+              return bool(versions) and all((tuple(map(int, v.split('.'))) + (0, 0))[:3] <= (13, 0, 0) for v in versions)
+
           app = pathlib.Path(sys.argv[1])
           for path in [*app.joinpath('Contents/MacOS').iterdir(), *app.joinpath('Contents/Frameworks').iterdir()]:
               subprocess.check_call(['lipo', str(path), '-verify_arch', 'x86_64'])
-              text = subprocess.check_output(['vtool', '-show-build', str(path)], text=True)
-              versions = re.findall(r'(?m)^\s*(?:minos|version)\s+(\d+(?:\.\d+)+)\s*$', text)
-              print(path.name, versions, flush=True)
-              if not versions or any((tuple(map(int, v.split('.'))) + (0, 0))[:3] > (13, 0, 0) for v in versions):
+              text = subprocess.check_output(['vtool', '-arch', 'x86_64', '-show-build', str(path)], text=True)
+              versions = minimum_versions(text)
+              print(path.name, 'macOS minimum:', versions, flush=True)
+              if not supports_ventura(versions):
                   raise SystemExit(f'Ventura-Ziel nicht erfuellt: {path.name}: {versions}')
           PYTHON
           python3 verify.py "$APP"
