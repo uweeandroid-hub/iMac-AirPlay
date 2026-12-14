@@ -1,4 +1,4 @@
-name: iMac AirPlay 2 Beta – Intel Ventura
+name: StreamAir – Intel Ventura
 on:
   workflow_dispatch:
 permissions:
@@ -94,7 +94,7 @@ jobs:
             ${{ runner.temp }}/imac-airplay-v2/ffmpeg
             ${{ runner.temp }}/imac-airplay-v2/sources
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
-      - name: AirPlay 2.0 Beta und DMG bauen (klassischer AirPlay-Empfang)
+      - name: StreamAir und DMG bauen (klassischer AirPlay-Empfang)
         shell: bash
         run: |
           set -euxo pipefail
@@ -116,7 +116,7 @@ jobs:
           autoreconf -fi
           ./configure --with-os=darwin --with-dns_sd --with-ssl=openssl --with-coreaudio --with-ffmpeg --with-metadata --with-metadata-pipe
           make -j"$(sysctl -n hw.ncpu)"
-          APP="$WORK/staging/iMac AirPlay 2.app"
+          APP="$WORK/staging/StreamAir.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
           cp shairport-sync "$APP/Contents/MacOS/"
           cp LICENSE* "$APP/Contents/Resources/Licenses/" || true
@@ -130,6 +130,7 @@ jobs:
           import AudioToolbox
           import ServiceManagement
           import Darwin
+          import Network
 
           // Shairport Sync's private FIFO carries XML-like records with base64 payloads.
           final class MetadataFeed {
@@ -139,7 +140,7 @@ jobs:
               private let directory: URL
               let path: String
               init(onItem: @escaping (String, String, Data) -> Void) throws {
-                  directory = FileManager.default.temporaryDirectory.appendingPathComponent("iMacAirPlay-" + UUID().uuidString)
+                  directory = FileManager.default.temporaryDirectory.appendingPathComponent("StreamAir-" + UUID().uuidString)
                   path = directory.appendingPathComponent("metadata").path
                   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                   guard mkfifo(path, 0o600) == 0 else { try? FileManager.default.removeItem(at: directory); throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -249,12 +250,165 @@ jobs:
               }
           }
 
+
+          // Resolve only the advertised DACP port; send credentials exclusively to the
+          // numeric address of the active RTSP sender reported by Shairport Sync.
+          enum TransportCommand: String, CaseIterable {
+              case previous = "previtem", play = "play", pause = "pause", stop = "stop", next = "nextitem"
+              var label: String {
+                  switch self { case .previous: return "Vorheriger Titel"; case .play: return "Wiedergabe"; case .pause: return "Pause"; case .stop: return "Wiedergabe stoppen"; case .next: return "Nächster Titel" }
+              }
+              var symbol: String {
+                  switch self { case .previous: return "backward.end.fill"; case .play: return "play.fill"; case .pause: return "pause.fill"; case .stop: return "stop.fill"; case .next: return "forward.end.fill" }
+              }
+          }
+
+          final class RemoteControl: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+              private var browser: NetServiceBrowser?
+              private var services: [NetService] = []
+              private var address = ""
+              private var token = ""
+              private var dacpID: UInt64?
+              private var port: UInt16 = 0
+              private var connection: NWConnection?
+              private var response = Data()
+              private var timeout: DispatchWorkItem?
+              var changed: (() -> Void)?
+              var result: ((String, TransportCommand, Bool) -> Void)?
+              var ready: Bool { !address.isEmpty && !token.isEmpty && dacpID != nil && port != 0 }
+              var busy: Bool { connection != nil }
+
+              private func numericAddress(_ value: String) -> Bool {
+                  let pieces = value.split(separator: "%", omittingEmptySubsequences: false)
+                  guard pieces.count <= 2, let first = pieces.first else { return false }
+                  if pieces.count == 2 {
+                      guard !pieces[1].isEmpty, pieces[1].utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 || $0 == 45 }) else { return false }
+                  }
+                  let base = String(first)
+                  var v4 = in_addr(), v6 = in6_addr()
+                  return (pieces.count == 1 && base.withCString { inet_pton(AF_INET, $0, &v4) } == 1) || base.withCString { inet_pton(AF_INET6, $0, &v6) } == 1
+              }
+              private func parseID(_ value: String) -> UInt64? {
+                  var id = value.lowercased()
+                  if id.hasPrefix("0x") { id.removeFirst(2) }
+                  guard !id.isEmpty, id.count <= 16, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+                  return UInt64(id, radix: 16)
+              }
+              func reset() {
+                  cancelRequest(); stopDiscovery(); address = ""; token = ""; dacpID = nil; port = 0; changed?()
+              }
+              func setAddress(_ value: String) {
+                  let clean = numericAddress(value) ? value : ""
+                  if address != clean { cancelRequest(); address = clean; changed?() }
+              }
+              func setToken(_ value: String) {
+                  let clean = !value.isEmpty && value.utf8.count <= 32 && value.utf8.allSatisfy({ (48...57).contains($0) }) ? value : ""
+                  if token != clean { cancelRequest(); token = clean; changed?() }
+              }
+              func setID(_ value: String) {
+                  let next = parseID(value)
+                  if next == dacpID { return }
+                  cancelRequest(); stopDiscovery(); port = 0; dacpID = next
+                  if next != nil {
+                      let b = NetServiceBrowser(); browser = b; b.delegate = self
+                      b.searchForServices(ofType: "_dacp._tcp.", inDomain: "local.")
+                  }
+                  changed?()
+              }
+              private func stopDiscovery() {
+                  browser?.delegate = nil; browser?.stop(); browser = nil
+                  for service in services { service.delegate = nil; service.stop() }
+                  services.removeAll()
+              }
+              func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+                  let prefix = "itunes_ctrl_"
+                  guard self.browser === browser, let id = dacpID, service.name.lowercased().hasPrefix(prefix), parseID(String(service.name.dropFirst(prefix.count))) == id else { return }
+                  guard !services.contains(where: { $0 == service }) else { return }
+                  services.append(service); service.delegate = self; service.resolve(withTimeout: 8)
+              }
+              func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+                  guard self.browser === browser else { return }
+                  for entry in services where entry == service { entry.delegate = nil; entry.stop() }
+                  services.removeAll { $0 == service }
+                  updatePort()
+              }
+              func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String : NSNumber]) {
+                  guard self.browser === browser else { return }
+                  stopDiscovery(); cancelRequest(); port = 0; changed?()
+              }
+              func netServiceDidResolveAddress(_ sender: NetService) {
+                  guard services.contains(where: { $0 === sender }) else { return }
+                  updatePort()
+              }
+              func netService(_ sender: NetService, didNotResolve errorDict: [String : NSNumber]) {
+                  guard services.contains(where: { $0 === sender }) else { return }
+                  sender.delegate = nil; sender.stop(); services.removeAll { $0 === sender }; updatePort()
+              }
+              private func updatePort() {
+                  // If competing records disagree, fail closed instead of guessing.
+                  let ports = Set(services.compactMap { service -> UInt16? in
+                      guard service.port > 0 else { return nil }; return UInt16(exactly: service.port)
+                  })
+                  let next = ports.count == 1 ? (ports.first ?? 0) : 0
+                  if next != port { cancelRequest(); port = next; changed?() }
+              }
+              private func cancelRequest() {
+                  timeout?.cancel(); timeout = nil
+                  connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
+                  response.removeAll()
+              }
+              func send(_ command: TransportCommand) {
+                  guard ready, !busy, let endpointPort = NWEndpoint.Port(rawValue: port) else { return }
+                  let host = address.contains(":") ? "[\(address)]" : address
+                  let request = "GET /ctrl-int/1/\(command.rawValue) HTTP/1.1\r\nHost: \(host):\(port)\r\nActive-Remote: \(token)\r\nConnection: close\r\n\r\n"
+                  let c = NWConnection(host: NWEndpoint.Host(address), port: endpointPort, using: .tcp)
+                  connection = c; response.removeAll(); changed?()
+                  let work = DispatchWorkItem { [weak self, weak c] in
+                      guard let self = self, let c = c else { return }; self.finish(c, command, "Keine Antwort vom Sender.", false)
+                  }
+                  timeout = work; DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+                  c.stateUpdateHandler = { [weak self, weak c] state in
+                      guard let self = self, let c = c, self.connection === c else { return }
+                      switch state {
+                      case .ready:
+                          c.send(content: Data(request.utf8), completion: .contentProcessed { [weak self, weak c] error in
+                              guard let self = self, let c = c, self.connection === c else { return }
+                              if error != nil { self.finish(c, command, "Befehl konnte nicht gesendet werden.", false) }
+                              else { self.read(c, command) }
+                          })
+                      case .failed(_): self.finish(c, command, "Sender nicht erreichbar.", false)
+                      default: break
+                      }
+                  }
+                  c.start(queue: .main)
+              }
+              private func read(_ c: NWConnection, _ command: TransportCommand) {
+                  c.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak c] data, _, complete, error in
+                      guard let self = self, let c = c, self.connection === c else { return }
+                      if let data = data { self.response.append(data) }
+                      if let end = self.response.range(of: Data("\r\n".utf8)) {
+                          let line = String(decoding: self.response[..<end.lowerBound], as: UTF8.self).split(separator: " ")
+                          if line.count >= 2, line[0].hasPrefix("HTTP/"), let status = Int(line[1]) {
+                              let ok = (200..<300).contains(status)
+                              self.finish(c, command, ok ? "\(command.label): vom Sender bestätigt." : "\(command.label): Sender meldet HTTP \(status).", ok)
+                          } else { self.finish(c, command, "Ungültige Antwort vom Sender.", false) }
+                      } else if complete || error != nil || self.response.count > 8192 {
+                          self.finish(c, command, "Keine gültige Antwort vom Sender.", false)
+                      } else { self.read(c, command) }
+                  }
+              }
+              private func finish(_ c: NWConnection, _ command: TransportCommand, _ message: String, _ ok: Bool) {
+                  guard connection === c else { return }
+                  cancelRequest(); changed?(); result?(message, command, ok)
+              }
+          }
+
           final class Receiver: NSObject, NSApplicationDelegate, ObservableObject {
               @Published var running = false
               @Published var stopping = false
               @Published var streaming = false
               @Published var error = ""
-              @Published var name = UserDefaults.standard.string(forKey: "ReceiverName") ?? "iMac 2017"
+              @Published var name = UserDefaults.standard.string(forKey: "ReceiverName") ?? "StreamAir"
               @Published var title = ""
               @Published var artist = ""
               @Published var album = ""
@@ -265,6 +419,13 @@ jobs:
               @Published var login = false
               @Published var loginNote = ""
               @Published var logText = ""
+              @Published var remoteReady = false
+              @Published var remoteBusy = false
+              @Published var remoteNote = ""
+              private let remote = RemoteControl()
+              private var remoteItems: [NSMenuItem] = []
+              private var remoteHeld = false
+              var canControl: Bool { running && !stopping && remoteReady && !remoteBusy }
               let sound = Sound()
               private var process: Process?
               private var feed: MetadataFeed?
@@ -284,21 +445,40 @@ jobs:
                   var album: String? = nil
               }
               private var timer: Timer?
-                  let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/iMac AirPlay 2.log")
+                  let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/StreamAir.log")
               var status: String { stopping ? "Wird gestoppt …" : streaming ? "Stream läuft" : running ? "Bereit zum Empfangen" : "Empfänger gestoppt" }
               func applicationDidFinishLaunching(_ notification: Notification) {
                   item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-                  item.button?.image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "iMac AirPlay")
-                  item.button?.title = " AirPlay"
+                  item.button?.image = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "StreamAir")
+                  item.button?.title = " StreamAir"
                   let menu = NSMenu(); menu.autoenablesItems = false
                   stateItem.isEnabled = false; trackItem.isEnabled = false
                   menu.addItem(stateItem); menu.addItem(trackItem); menu.addItem(.separator())
-                  for m in [NSMenuItem(title: "iMac AirPlay öffnen", action: #selector(showWindow), keyEquivalent: ""), toggleItem, NSMenuItem(title: "Protokoll öffnen", action: #selector(openLog), keyEquivalent: ""), NSMenuItem(title: "Beenden", action: #selector(quit), keyEquivalent: "q")] { m.target = self; menu.addItem(m) }
+                  for m in [NSMenuItem(title: "StreamAir öffnen", action: #selector(showWindow), keyEquivalent: ""), toggleItem, NSMenuItem(title: "Protokoll öffnen", action: #selector(openLog), keyEquivalent: ""), NSMenuItem(title: "Beenden", action: #selector(quit), keyEquivalent: "q")] { m.target = self; menu.addItem(m) }
+                  let transport = NSMenu(title: "Wiedergabe")
+                  transport.autoenablesItems = false
+                  for (index, command) in TransportCommand.allCases.enumerated() {
+                      let m = NSMenuItem(title: command.label, action: #selector(menuTransport(_:)), keyEquivalent: "")
+                      m.tag = index; m.target = self; m.isEnabled = false
+                      remoteItems.append(m); transport.addItem(m)
+                  }
+                  let submenu = NSMenuItem(title: "Wiedergabe", action: nil, keyEquivalent: "")
+                  submenu.submenu = transport; menu.insertItem(submenu, at: 3)
                   item.menu = menu
+                  remote.changed = { [weak self] in
+                      guard let self = self else { return }
+                      self.remoteReady = self.remote.ready; self.remoteBusy = self.remote.busy; self.updateMenu()
+                  }
+                  remote.result = { [weak self] message, command, ok in
+                      guard let self = self else { return }
+                      self.remoteNote = message
+                      if ok && (command == .pause || command == .stop) { self.remoteHeld = true; self.lastProgress = nil }
+                      if ok && command == .play { self.remoteHeld = false }
+                  }
                   refreshLogin(); start()
                   timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                       guard let self = self else { return }
-                      if self.streaming, let t = self.lastProgress, let e = self.elapsed, let d = self.duration {
+                      if self.streaming, !self.remoteHeld, let t = self.lastProgress, let e = self.elapsed, let d = self.duration {
                           let delta = Date().timeIntervalSince(t)
                           // Only extrapolate briefly after a fresh progress message.
                           if delta < 3 { self.elapsed = min(d, e + 1) }
@@ -309,7 +489,7 @@ jobs:
               @objc func showWindow() {
                   if window == nil {
                       let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 650), styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
-                      w.title = "iMac AirPlay"; w.minSize = NSSize(width: 780, height: 610); w.isReleasedWhenClosed = false
+                      w.title = "StreamAir"; w.minSize = NSSize(width: 780, height: 610); w.isReleasedWhenClosed = false
                       w.contentView = NSHostingView(rootView: Dashboard(receiver: self, sound: sound))
                       w.center(); window = w
                   }
@@ -322,7 +502,17 @@ jobs:
                   trackItem.title = title.isEmpty ? "Kein Titel verfügbar" : String((title + (artist.isEmpty ? "" : " — " + artist)).prefix(80))
                   toggleItem.title = running ? "Empfänger stoppen" : "Empfänger starten"
                   toggleItem.isEnabled = !stopping
+                  for m in remoteItems { m.isEnabled = canControl }
               }
+              @objc private func menuTransport(_ sender: NSMenuItem) {
+                  guard TransportCommand.allCases.indices.contains(sender.tag) else { return }
+                  transport(TransportCommand.allCases[sender.tag])
+              }
+              func transport(_ command: TransportCommand) {
+                  guard canControl else { return }
+                  remoteNote = "Sende: \(command.label) …"; remote.send(command)
+              }
+              private func clearRemote() { remote.reset(); remoteNote = ""; remoteHeld = false }
               private func clearTrack() {
                   title = ""; artist = ""; album = ""; art = nil; sender = ""
                   elapsed = nil; duration = nil; lastProgress = nil
@@ -345,8 +535,12 @@ jobs:
               private func consume(_ type: String, _ code: String, _ data: Data) {
                   let text = String(data: data, encoding: .utf8) ?? ""
                   switch (type, code) {
-                  case ("ssnc", "pbeg"), ("ssnc", "prsm"): streaming = true
-                  case ("ssnc", "pend"): streaming = false; clearTrack()
+                  case ("ssnc", "conn"): clearRemote(); remote.setAddress(text)
+                  case ("ssnc", "clip"): remote.setAddress(text)
+                  case ("ssnc", "acre"): remote.setToken(text)
+                  case ("ssnc", "daid"): remote.setID(text)
+                  case ("ssnc", "pbeg"), ("ssnc", "prsm"), ("ssnc", "pres"): streaming = true; remoteHeld = false
+                  case ("ssnc", "pend"): streaming = false; clearTrack(); clearRemote()
                   case ("ssnc", "snam"): sender = text
                   case ("ssnc", "PICT"):
                       // Do not discard the last valid image when an empty/invalid picture arrives.
@@ -376,17 +570,17 @@ jobs:
                   updateMenu()
               }
               @objc func toggleReceiver() { if running { stop() } else { start() } }
-              func stop() { guard let p = process, p.isRunning else { return }; stopping = true; updateMenu(); p.terminate() }
+              func stop() { guard let p = process, p.isRunning else { return }; stopping = true; clearRemote(); updateMenu(); p.terminate() }
               func start() {
                   guard process == nil else { return }
-                  error = ""; clearTrack(); generation = UUID(); let token = generation
+                  error = ""; clearTrack(); clearRemote(); generation = UUID(); let token = generation
                   do {
-                      guard let binary = Bundle.main.url(forAuxiliaryExecutable: "shairport-sync") else { throw NSError(domain: "iMac AirPlay", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empfängerdatei fehlt."]) }
+                      guard let binary = Bundle.main.url(forAuxiliaryExecutable: "shairport-sync") else { throw NSError(domain: "StreamAir", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empfängerdatei fehlt."]) }
                       let f = try MetadataFeed { [weak self] t,c,d in guard let self = self, self.generation == token else { return }; self.consume(t,c,d) }
                       feed = f
                       let config = URL(fileURLWithPath: f.path).deletingLastPathComponent().appendingPathComponent("receiver.conf")
                       let escaped = f.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-                      try "general = { name = \"iMac 2017\"; };\nmetadata = { enabled = \"yes\"; include_cover_art = \"yes\"; pipe_name = \"\(escaped)\"; };\n".write(to: config, atomically: true, encoding: .utf8)
+                      try "general = { name = \"StreamAir\"; };\nmetadata = { enabled = \"yes\"; include_cover_art = \"yes\"; pipe_name = \"\(escaped)\"; };\n".write(to: config, atomically: true, encoding: .utf8)
                       try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                       try Data().write(to: logURL, options: .atomic)
                       let log = try FileHandle(forWritingTo: logURL)
@@ -397,7 +591,7 @@ jobs:
                       p.terminationHandler = { [weak self] ended in DispatchQueue.main.async {
                           guard let self = self, self.process === ended else { return }
                           self.generation = UUID(); self.process = nil; self.feed?.close(); self.feed = nil
-                          self.running = false; self.streaming = false; self.clearTrack()
+                          self.running = false; self.streaming = false; self.clearTrack(); self.clearRemote()
                           if !self.stopping {
                               self.readLog()
                               let lower = self.logText.lowercased()
@@ -433,7 +627,7 @@ jobs:
               }
               @objc func openLog() { NSWorkspace.shared.open(logURL) }
               @objc private func quit() { NSApp.terminate(nil) }
-              func applicationWillTerminate(_ notification: Notification) { if let p = process, p.isRunning { p.terminate() }; feed?.close(); timer?.invalidate() }
+              func applicationWillTerminate(_ notification: Notification) { if let p = process, p.isRunning { p.terminate() }; feed?.close(); timer?.invalidate(); clearRemote() }
           }
 
           struct Panel<Content: View>: View {
@@ -457,7 +651,7 @@ jobs:
                               else if page == "Protokoll" { logs }
                               else { about }
                               if !receiver.error.isEmpty { Label(receiver.error, systemImage: "exclamationmark.triangle").font(.callout).foregroundColor(.orange) }
-                              Text("Version 2.0.1 Beta · AirPlay Audio · Powered by Shairport Sync").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                              Text("Version 2.0.2 Beta · AirPlay 1 · Powered by Shairport Sync").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                           }.padding(24).frame(maxWidth: 850)
                       }.background(LinearGradient(colors: [Color.accentColor.opacity(0.10), Color(nsColor: .windowBackgroundColor)], startPoint: .topLeading, endPoint: .bottomTrailing))
                   }.frame(minWidth: 780, minHeight: 610).onAppear { draft = receiver.name }
@@ -467,7 +661,7 @@ jobs:
                       VStack(spacing: 10) {
                           if let icon = NSImage(named: NSImage.Name("AppIcon")) { Image(nsImage: icon).resizable().frame(width: 78,height: 78) }
                           else { Image(systemName: "airplayaudio").font(.system(size: 43)).foregroundStyle(.blue) }
-                          Text("iMac AirPlay").font(.title2.bold())
+                          Text("StreamAir").font(.title2.bold())
                           Text("Wireless Audio Receiver").font(.caption).foregroundStyle(.secondary)
                       }.frame(maxWidth: .infinity).padding(.bottom, 24)
                       ForEach(sections.indices, id: \.self) { index in
@@ -488,6 +682,7 @@ jobs:
                           Spacer()
                       }.padding(22).background((receiver.running ? Color.green : Color.gray).opacity(0.13), in: RoundedRectangle(cornerRadius: 20))
                       Panel {
+                          VStack(alignment: .leading, spacing: 16) {
                           HStack(spacing: 18) {
                               Group { if let art = receiver.art { Image(nsImage: art).resizable().scaledToFit() } else { ZStack { RoundedRectangle(cornerRadius: 14).fill(LinearGradient(colors: [.blue.opacity(0.7), .indigo.opacity(0.8)], startPoint: .topLeading, endPoint: .bottomTrailing)); Image(systemName: "music.note").font(.system(size: 42)).foregroundStyle(.white) } } }.frame(width: 112,height: 112).clipShape(RoundedRectangle(cornerRadius: 14))
                               VStack(alignment: .leading, spacing: 7) {
@@ -497,6 +692,18 @@ jobs:
                                   if !receiver.album.isEmpty { Text(receiver.album).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                                   if let e = receiver.elapsed, let d = receiver.duration, d > 0 { ProgressView(value: min(e,d), total: d); HStack { Text(clock(e)); Spacer(); Text(clock(d)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                               }.frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                          HStack(spacing: 14) {
+                              Spacer(minLength: 0)
+                              ForEach(TransportCommand.allCases, id: \.self) { command in
+                                  Button { receiver.transport(command) } label: {
+                                      Image(systemName: command.symbol).font(.system(size: 19, weight: .semibold)).frame(width: 32, height: 28)
+                                  }.buttonStyle(.bordered).controlSize(.large).help(command.label).accessibilityLabel(Text(command.label))
+                              }
+                              Spacer(minLength: 0)
+                          }.disabled(!receiver.canControl)
+                          Text(receiver.remoteNote.isEmpty ? (receiver.remoteReady ? "Wiedergabesteuerung verfügbar" : "Fernsteuerung: wartet auf einen kompatiblen Sender") : receiver.remoteNote)
+                              .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                           }
                       }
                       Panel {
@@ -520,7 +727,7 @@ jobs:
                   VStack(alignment: .leading, spacing: 16) { Text("Einstellungen").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("AirPlay-Name").font(.headline); TextField("Name", text: $draft); Button("Namen übernehmen") { receiver.applyName(draft) }.buttonStyle(.borderedProminent); Text("Der Empfänger wird bei einer Namensänderung neu gestartet.").font(.caption).foregroundStyle(.secondary); Divider(); Toggle("Beim Anmelden starten", isOn: Binding(get: {receiver.login}, set: {receiver.setLogin($0)})); Text(receiver.loginNote).font(.caption).foregroundStyle(.secondary) } } }
               }
               private var logs: some View { VStack(alignment: .leading, spacing: 16) { Text("Protokoll").font(.largeTitle.bold()); HStack { Button("Aktualisieren") { receiver.readLog() }; Button("In Finder / Standard-App öffnen") { receiver.openLog() } }; Panel { Text(receiver.logText.isEmpty ? "Keine Meldungen" : receiver.logText).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } } }
-              private var about: some View { VStack(alignment: .leading, spacing: 16) { Text("Über iMac AirPlay").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("Version 2.0.1 Beta").font(.title2.bold()); Text("Klassischer AirPlay-Audioempfänger für Intel-Macs. Musik bleibt im lokalen Netzwerk. Keine Änderungen an OCLP."); Link("Shairport Sync – Open Source", destination: URL(string: "https://github.com/mikebrady/shairport-sync")!); Button("Lizenzen öffnen") { if let url = Bundle.main.resourceURL?.appendingPathComponent("Licenses") { NSWorkspace.shared.open(url) } } } } } }
+              private var about: some View { VStack(alignment: .leading, spacing: 16) { Text("Über StreamAir").font(.largeTitle.bold()); Panel { VStack(alignment: .leading, spacing: 12) { Text("Version 2.0.2 Beta").font(.title2.bold()); Text("Klassischer AirPlay-Audioempfänger für Intel-Macs. Musik bleibt im lokalen Netzwerk. Keine Änderungen an OCLP."); Link("Shairport Sync – Open Source", destination: URL(string: "https://github.com/mikebrady/shairport-sync")!); Button("Lizenzen öffnen") { if let url = Bundle.main.resourceURL?.appendingPathComponent("Licenses") { NSWorkspace.shared.open(url) } } } } } }
               private func clock(_ t: Double) -> String { let i = Int(max(0,t)); return String(format:"%d:%02d", i/60, i%60) }
           }
           let app = NSApplication.shared
@@ -533,17 +740,17 @@ jobs:
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
-          <key>CFBundleExecutable</key><string>iMacAirPlay</string>
+          <key>CFBundleExecutable</key><string>StreamAir</string>
           <key>CFBundleIdentifier</key><string>local.imac.airplayreceiver.v2</string>
-          <key>CFBundleName</key><string>iMac AirPlay 2</string>
-          <key>CFBundleDisplayName</key><string>iMac AirPlay 2</string>
+          <key>CFBundleName</key><string>StreamAir</string>
+          <key>CFBundleDisplayName</key><string>StreamAir</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>3</string>
-          <key>CFBundleShortVersionString</key><string>2.0.1</string>
+          <key>CFBundleVersion</key><string>4</string>
+          <key>CFBundleShortVersionString</key><string>2.0.2</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>CFBundleIconFile</key><string>AppIcon</string>
           <key>NSLocalNetworkUsageDescription</key><string>Empfängt Musik von AirPlay-Geräten im lokalen Netzwerk.</string>
-          <key>NSBonjourServices</key><array><string>_raop._tcp</string><string>_airplay._tcp</string></array>
+          <key>NSBonjourServices</key><array><string>_raop._tcp</string><string>_airplay._tcp</string><string>_dacp._tcp</string></array>
           <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           PLIST
@@ -726,7 +933,7 @@ jobs:
               subprocess.check_call(["codesign", "--force", "--sign", "-", str(target)])
           PYTHON
           python3 bundle.py "$APP"
-          xcrun swiftc -swift-version 5 -target x86_64-apple-macos13.0 -O main.swift -o "$APP/Contents/MacOS/iMacAirPlay"
+          xcrun swiftc -swift-version 5 -target x86_64-apple-macos13.0 -O main.swift -o "$APP/Contents/MacOS/StreamAir"
           plutil -lint "$APP/Contents/Info.plist"
           # Reject any embedded binary with a deployment target above Ventura.
           cat > verify.py <<'PYTHON'
@@ -766,23 +973,23 @@ jobs:
                   raise SystemExit(f'Ventura-Ziel nicht erfuellt: {path.name}: {versions}')
           PYTHON
           python3 verify.py "$APP"
-          codesign --force --sign - "$APP/Contents/MacOS/iMacAirPlay"
+          codesign --force --sign - "$APP/Contents/MacOS/StreamAir"
           codesign --force --sign - "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
-          mv "$APP" "$WORK/iMac AirPlay 2.app"
-          "$WORK/iMac AirPlay 2.app/Contents/MacOS/shairport-sync" -V 2>&1 | tee "$WORK/version.txt"
+          mv "$APP" "$WORK/StreamAir.app"
+          "$WORK/StreamAir.app/Contents/MacOS/shairport-sync" -V 2>&1 | tee "$WORK/version.txt"
           grep -i coreaudio "$WORK/version.txt"
-          mv "$WORK/iMac AirPlay 2.app" "$APP"
+          mv "$WORK/StreamAir.app" "$APP"
           ln -s /Applications "$WORK/staging/Programme"
-          hdiutil create -volname 'iMac AirPlay 2' -srcfolder "$WORK/staging" -format UDZO -ov "$GITHUB_WORKSPACE/output/iMac-AirPlay-2.0.1-Intel-Ventura.dmg"
-          hdiutil verify "$GITHUB_WORKSPACE/output/iMac-AirPlay-2.0.1-Intel-Ventura.dmg"
+          hdiutil create -volname 'StreamAir' -srcfolder "$WORK/staging" -format UDZO -ov "$GITHUB_WORKSPACE/output/StreamAir-2.0.2-Intel-Ventura.dmg"
+          hdiutil verify "$GITHUB_WORKSPACE/output/StreamAir-2.0.2-Intel-Ventura.dmg"
           mkdir -p "$GITHUB_WORKSPACE/output/Quellcode"
           cp "$WORK/sources/"*.tar.* "$WORK/shairport.tar.gz" "$WORK/main.swift" "$WORK/bundle.py" "$WORK/verify.py" "$GITHUB_WORKSPACE/output/Quellcode/"
           cp "$GITHUB_WORKSPACE/.github/workflows/build-v2.yml" "$GITHUB_WORKSPACE/output/Quellcode/"
       - name: DMG und Quellcode bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: iMac-AirPlay-2.0.1-Intel-Ventura
+          name: StreamAir-2.0.2-Intel-Ventura
           path: output/
           if-no-files-found: error
           retention-days: 7
